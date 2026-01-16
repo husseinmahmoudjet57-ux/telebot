@@ -1,0 +1,228 @@
+import os
+import asyncio
+from flask import Flask, request, Response
+from aiogram import Bot, Dispatcher, types
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+
+TOKEN = os.environ["BOT_TOKEN"]
+OWNER_ID = int(os.environ["OWNER_ID"])
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+# النماذج مع السعر
+forms = {
+    "نموذج 1": "1000 ل.س",
+    "نموذج 2": "1500 ل.س",
+    "نموذج 3": "2000 ل.س"
+}
+
+# أرقام الدفع
+PAYMENT_NUMBERS = {
+    "شام كاش": "0930XXXXXX",
+    "سيرياتيل كاش": "0940XXXXXX"
+}
+
+BACK_BUTTON_TEXT = "🔙 رجوع"
+ACCEPT_BUTTON_TEXT = "موافق ✅"
+
+# تخزين بيانات المستخدمين والطلبات
+user_selected_form = {}
+user_selected_payment = {}
+pending_orders = {}
+active_sessions = {}
+payment_approval = {}
+can_send_photo = {}
+
+# لوحات المفاتيح
+def get_forms_keyboard():
+    return ReplyKeyboardMarkup([[KeyboardButton(text=form)] for form in forms.keys()], resize_keyboard=True)
+
+def get_payment_keyboard():
+    return ReplyKeyboardMarkup([
+        [KeyboardButton(text="شام كاش")],
+        [KeyboardButton(text="سيرياتيل كاش")],
+        [KeyboardButton(text=BACK_BUTTON_TEXT)]
+    ], resize_keyboard=True)
+
+def create_order_keyboard(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="أرسل الملف", callback_data=f"order_{user_id}"),
+            InlineKeyboardButton(text="إزالة", callback_data=f"delete_{user_id}")
+        ]
+    ])
+
+# بدء البوت
+@dp.message_handler(commands=["start"])
+async def start(message: types.Message):
+    user_id = message.from_user.id
+    if user_id == OWNER_ID:
+        if pending_orders:
+            for uid in pending_orders.keys():
+                await send_order_to_owner(uid)
+        else:
+            await message.answer("لا توجد طلبات جديدة حالياً.")
+    else:
+        await message.answer("أهلاً في بوت باقة رياضيات سورية 👋\nاضغط على /forms لرؤية النماذج.")
+
+@dp.message_handler(commands=["forms"])
+async def show_forms(message: types.Message):
+    if message.from_user.id != OWNER_ID:
+        await message.answer("اختر النموذج الذي تريد شراءه:", reply_markup=get_forms_keyboard())
+
+# إرسال الطلب للمالك
+async def send_order_to_owner(user_id: int):
+    order = pending_orders[user_id]
+    msg = await bot.send_photo(
+        chat_id=OWNER_ID,
+        photo=order["photo_file_id"],
+        caption=(
+            f"طلب جديد ⚡\n"
+            f"المستخدم: @{order['username']}\n"
+            f"النموذج: {order['form']}\n"
+            f"طريقة الدفع: {order['payment']}"
+        ),
+        reply_markup=create_order_keyboard(user_id)
+    )
+    pending_orders[user_id]["button_message_id"] = msg.message_id
+
+# التعامل مع المشتري
+@dp.message_handler()
+async def handle_message(message: types.Message):
+    user_id = message.from_user.id
+    text = message.text
+
+    # المالك يرسل الملف
+    if user_id == OWNER_ID and user_id in active_sessions:
+        target_id = active_sessions[user_id]
+        if message.document:
+            await bot.send_document(chat_id=target_id, document=message.document.file_id)
+        elif message.photo:
+            await bot.send_photo(chat_id=target_id, photo=message.photo[-1].file_id)
+
+        button_id = pending_orders[target_id]["button_message_id"]
+        await bot.edit_message_reply_markup(chat_id=OWNER_ID, message_id=button_id, reply_markup=None)
+        await bot.send_message(chat_id=OWNER_ID, text=f"تم الإرسال ✅ للمستخدم @{pending_orders[target_id]['username']}")
+        pending_orders.pop(target_id)
+        active_sessions.pop(user_id)
+        return
+
+    # الرجوع
+    if text == BACK_BUTTON_TEXT:
+        payment_approval[user_id] = False
+        can_send_photo[user_id] = False
+        if user_id in user_selected_payment:
+            user_selected_payment.pop(user_id)
+        await message.answer("اختر النموذج الذي تريد شراءه:", reply_markup=get_forms_keyboard())
+        return
+
+    # اختيار نموذج
+    if text in forms:
+        user_selected_form[user_id] = text
+        can_send_photo[user_id] = False
+        await message.answer(
+            f"لقد اخترت {text} بسعر: {forms[text]}\nاختر طريقة الدفع:",
+            reply_markup=get_payment_keyboard()
+        )
+        return
+
+    # اختيار طريقة الدفع
+    if text in ["شام كاش", "سيرياتيل كاش"]:
+        if user_id not in user_selected_form:
+            await message.answer("يرجى اختيار النموذج أولاً.")
+            return
+        user_selected_payment[user_id] = text
+        payment_approval[user_id] = False
+        can_send_photo[user_id] = False
+
+        note_text = (
+            "⚠️ ملاحظة مهمة لسيرياتيل كاش:\n"
+            "- يجب استخدام التحويل اليدوي من تطبيق أقرب إليك أو من ماكينة الخدمة الذاتية.\n"
+            "- الحوالة يجب أن تكون من الرقم الشخصي حصراً."
+        ) if text == "سيرياتيل كاش" else "⚠️ ملاحظة: يرجى عدم تفعيل خيار إخفاء الهوية أثناء التحويل."
+
+        keyboard = ReplyKeyboardMarkup(
+            [[KeyboardButton(text=ACCEPT_BUTTON_TEXT)], [KeyboardButton(text=BACK_BUTTON_TEXT)]],
+            resize_keyboard=True
+        )
+        await message.answer(note_text, reply_markup=keyboard)
+        return
+
+    # الموافقة على الملاحظة
+    if text == ACCEPT_BUTTON_TEXT:
+        payment_approval[user_id] = True
+        can_send_photo[user_id] = True
+        form_name = user_selected_form[user_id]
+        payment = user_selected_payment[user_id]
+        price = forms[form_name]
+        payment_number = PAYMENT_NUMBERS[payment]
+        await message.answer(
+            f"لقد اخترت الدفع بـ {payment}.\n"
+            f"الطلب: {form_name} بسعر {price}\n"
+            f"رقم الحساب: {payment_number}\n"
+            "يرجى تحويل المبلغ الى الرقم أعلاه ثم إرسال صورة شاشة لعملية التحويل:",
+            reply_markup=ReplyKeyboardMarkup([[KeyboardButton(text=BACK_BUTTON_TEXT)]], resize_keyboard=True)
+        )
+        return
+
+    # إرسال صورة التحويل
+    if message.photo:
+        if not can_send_photo.get(user_id):
+            await message.answer("يرجى اختيار طريقة الدفع أولاً قبل إرسال صورة التحويل.")
+            return
+        form_name = user_selected_form[user_id]
+        payment = user_selected_payment[user_id]
+        username = message.from_user.username if message.from_user and message.from_user.username else message.from_user.full_name
+        pending_orders[user_id] = {
+            "form": form_name,
+            "payment": payment,
+            "photo_file_id": message.photo[-1].file_id,
+            "username": username
+        }
+        await send_order_to_owner(user_id)
+        await message.answer("تم استلام صورة التحويل ✅ سيتم مراجعة الطلب والرد في أقرب وقت ممكن.")
+        return
+
+# زر المالك
+@dp.callback_query_handler(lambda c: c.data and (c.data.startswith("order_") or c.data.startswith("delete_")))
+async def handle_order_or_delete(query: CallbackQuery):
+    action, user_id = query.data.split("_")
+    user_id = int(user_id)
+
+    if action == "order":
+        active_sessions[query.from_user.id] = user_id
+        await bot.send_message(chat_id=OWNER_ID, text=f"أرسل الملف الآن إلى @{pending_orders[user_id]['username']}")
+    elif action == "delete":
+        if user_id in pending_orders:
+            await bot.delete_message(chat_id=OWNER_ID, message_id=pending_orders[user_id]["button_message_id"])
+            pending_orders.pop(user_id)
+    await query.answer()
+
+# Flask app
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return "Bot is running!"
+
+@app.route("/webhook", methods=["POST"])
+async def webhook():
+    update = types.Update(**await request.get_json())
+    await dp.process_update(update)
+    return Response(status=200)
+
+# إعداد Webhook عند تشغيل البوت
+async def on_startup():
+    webhook_url = f"{os.environ.get('WEBHOOK_URL')}/webhook"
+    await bot.set_webhook(webhook_url)
+
+# تشغيل البوت
+if __name__ == "__main__":
+    import nest_asyncio
+    nest_asyncio.apply()
+    import uvicorn
+
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(on_startup())
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
